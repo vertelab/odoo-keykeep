@@ -17,6 +17,16 @@ class ResConfigSettings(models.TransientModel):
     @api.model
     def get_values(self):
         res = super().get_values()
+        # Appen har groups="keykeep.group_manager". En användare utan den
+        # gruppen ser den inte i Inställningar — och ska därför inte få
+        # cron-rader skapade åt sig. Utan den här grinden skapade varje
+        # öppning av Inställningar (av vem som helst med tillträde till
+        # sidan) transienta keykeep.cron.line-poster, vilket gav
+        # AccessError för alla utan Keykeep Manager.
+        if not self.env.user.has_group('keykeep.group_manager'):
+            res['keykeep_cron_line_ids'] = [(5, 0, 0)]
+            return res
+
         crons = self.env['ir.cron'].search(
             [('cron_name', 'in', KEYKEEP_CRON_NAMES)], order='cron_name')
         res['keykeep_cron_line_ids'] = [(0, 0, {
