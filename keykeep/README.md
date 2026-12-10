@@ -142,3 +142,34 @@ transient-wizardn. Design:
   loggar kopieringen i access-log + chatter och returnerar värdet till
   client-action `keykeep_copy_value` (JS kopierar + notifierar). OBS: Odoo 18
   stödjer INTE `args` på `type="object"`-knappar — tre explicita metoder.
+
+## Cron-resultat (cron-task-result-keykeep)
+
+De sex schemalagda jobben returnerar `cron_tick`-kontraktet
+`{'result': {...}, 'metrics': {...}, 'objects': [...]}`. Se `cron_tick`-
+modulens README för formen.
+
+| Task | `count` | Objekt-rader |
+|---|---|---|
+| `_cron_update_renewal_dates` | abonnemang vars datum flyttades fram | `keykeep.subscription`, `role='updated'`, `detail` = `gammalt → nytt` |
+| `_cron_send_renewal_notifications` | skickade påminnelser | `keykeep.subscription`, `role='read'`, `detail` = mottagare |
+| `_cron_check_credential_expiry` | skickade utgångsvarningar | `keykeep.credential`, `role='read'`, `detail` = dagar kvar |
+| `_cron_check_credential_rotation` | skickade rotationsvarningar | `keykeep.credential`, `role='read'`, `detail` = dagar sedan rotation |
+| `_cron_cleanup_access_logs` | raderade loggrader | inga — posterna är borta |
+| `_cron_purge_credential_versions` | purgade versioner | inga — posterna är borta |
+
+Påminnelser och varningar är `role='read'`: de postar i chatter och ändrar
+inget på posten. `updated` hade påstått en fältändring som inte skedde.
+
+Städningen skapar inga objekt-rader — en rad som pekar på en raderad post är
+en död länk. Är den avstängd (`retention <= 0`) rapporteras `count = 0` med
+en sammanfattning som säger det, inte `None`: 0 säger "körningen genomfördes
+och städade inget", `None` säger "tasken rapporterade inte".
+
+### Rättad bugg
+
+`cred.get_credential_type_display()` finns inte — `credential_type` är en
+`Selection` på en vanlig modell, så Odoo genererar aldrig metoden. Båda
+varningstaskarna kastade `AttributeError` på första matchande credential,
+alltså var de döda. Ersatt med uppslag i
+`_fields['credential_type'].selection`.
