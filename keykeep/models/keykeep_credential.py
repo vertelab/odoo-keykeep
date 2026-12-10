@@ -14,8 +14,7 @@ Hardening (odoo-keykeep / keykeep-credential-hardening):
 import logging
 
 from cryptography.fernet import Fernet, InvalidToken
-
-from odoo import api, fields, models, _
+from odoo import _, api, fields, models
 from odoo.exceptions import UserError
 from odoo.tools.config import config
 
@@ -319,7 +318,7 @@ class KeykeepCredential(models.Model):
                 body=self._access_log_body(action, fields_accessed, ip_address),
                 subtype_xmlid="mail.mt_note",
             )
-        except Exception:  # noqa: BLE001
+        except Exception:
             _logger.warning(
                 "Keykeep: could not post access-log message on credential %s", self.id,
                 exc_info=True,
@@ -559,6 +558,9 @@ class KeykeepCredential(models.Model):
         Retention configurable via ir.config_parameter
         `keykeep.credential_version_retention` (default 10 versions kept per
         credential). Logs each purge in the credential access log.
+
+        Returns the cron_tick result contract with `count` = versions purged
+        and no object rows: the versions are gone (design D2).
         """
         keep = int(
             self.env["ir.config_parameter"]
@@ -566,9 +568,22 @@ class KeykeepCredential(models.Model):
             .get_param("keykeep.credential_version_retention", "10")
         )
         if keep <= 0:
-            return 0
+            _logger.info("Keykeep: Credential version purge disabled (retention 0).")
+            return {
+                "result": {
+                    "count": 0,
+                    "summary": "version purge disabled (retention 0)",
+                },
+            }
         total = 0
         for cred in self.search([("version_ids", "!=", False)]):
             total += cred.purge_old_versions(keep=keep)
         _logger.info("Keykeep: purged %d credential versions (keep=%d)", total, keep)
-        return total
+        return {
+            "result": {
+                "count": total,
+                "summary": (
+                    f"{total} credential version(s) purged (keep={keep})"
+                ),
+            },
+        }

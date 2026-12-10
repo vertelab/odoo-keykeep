@@ -90,6 +90,27 @@ faktureringsrätt via Odoos egna Basic/Bookkeeper/Accountant påverkas inte.
 
 ⚠️ Säkerhetsgrupperna ligger i `<data noupdate="1">`. XML-ändringen gäller
 därför bara nya databaser; befintliga kräver migrationen.
+=======
+## Cron-resultat (cron_tick-kontraktet)
+
+Alla keykeep-cron-tasks körs av `cron_tick` och returnerar kontraktets form
+`{'result': {...}, 'metrics': {...}, 'objects': [...]}`. `count` är alltid
+antalet poster körningen faktiskt rörde — en körning som gjorde noll arbete
+rapporterar `count = 0`, aldrig `None`.
+
+| Task | `count` | Objekt-rader |
+|---|---|---|
+| `_cron_update_renewal_dates` | Antal abonnemang vars förnyelsedatum flyttades fram | `keykeep.subscription`, `role='updated'`, `detail` = `gammalt → nytt` |
+| `_cron_send_renewal_notifications` | Antal skickade påminnelser | `keykeep.subscription`, `role='read'`, `detail` = mottagare |
+| `_cron_check_credential_expiry` | Antal skickade utgångsvarningar | `keykeep.credential`, `role='read'`, `detail` = dagar kvar |
+| `_cron_check_credential_rotation` | Antal skickade rotationsvarningar | `keykeep.credential`, `role='read'`, `detail` = dagar sedan rotation |
+| `_cron_cleanup_access_logs` | Antal raderade loggrader | Inga — posterna är borta |
+| `_cron_purge_credential_versions` | Antal purgade versioner | Inga — posterna är borta |
+
+Påminnelser och varningar är `role='read'`: de postar i chatter och ändrar
+inget på posten. Städningen skapar inga objekt-rader — en rad som pekar på en
+raderad post är en död länk. Är städningen avstängd (`retention <= 0`)
+rapporteras `count = 0` med en sammanfattning som säger det.
 
 ## Record rules
 

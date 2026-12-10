@@ -5,8 +5,7 @@ import logging
 from datetime import date, timedelta
 
 from dateutil.relativedelta import relativedelta
-
-from odoo import api, fields, models, _
+from odoo import _, api, fields, models
 from odoo.exceptions import ValidationError
 
 # `Markup`/`escape` live in markupsafe, not in odoo.tools (Odoo imports them
@@ -598,9 +597,15 @@ class KeykeepSubscription(models.Model):
     @api.model
     def _cron_update_renewal_dates(self):
         """Daily cron: advance next_renewal_date for auto-renew subscriptions
-        where the date has passed."""
+        where the date has passed.
+
+        Returns the cron_tick result contract: one `updated` object row per
+        subscription that actually moved, so a run that advanced nothing is
+        distinguishable from one that advanced twelve.
+        """
         today = date.today()
         subs = self.search([("auto_renew", "=", True), ("next_renewal_date", "<=", today), ("state", "=", "active")])
+        objects = []
         for sub in subs:
             freq_map = {
                 "monthly": relativedelta(months=sub.renewal_cycle),
@@ -610,8 +615,23 @@ class KeykeepSubscription(models.Model):
             }
             delta = freq_map.get(sub.renewal_frequency)
             if delta:
-                sub.next_renewal_date = sub.next_renewal_date + delta
-        _logger.info("Keykeep: Updated renewal dates for %d subscriptions.", len(subs))
+                # Read the old date before mutating — the detail carries both.
+                before = sub.next_renewal_date
+                sub.next_renewal_date = before + delta
+                objects.append({
+                    "model": "keykeep.subscription",
+                    "id": sub.id,
+                    "role": "updated",
+                    "detail": f"{before} → {sub.next_renewal_date}",
+                })
+        _logger.info("Keykeep: Updated renewal dates for %d subscriptions.", len(objects))
+        return {
+            "result": {
+                "count": len(objects),
+                "summary": f"{len(objects)} renewal date(s) advanced",
+            },
+            "objects": objects,
+        }
 
     # --- Cron: Send notifications ---
 
@@ -678,6 +698,10 @@ class KeykeepSubscription(models.Model):
         `_renewal_reminder_already_sent`. A reminder that has already been
         posted for this renewal is never posted again, so a retried or
         re-triggered run cannot flood the chatter.
+
+        Returns the cron_tick result contract. The reminder posts in the
+        chatter and changes nothing on the subscription, so each row is
+        `role='read'` with the recipient in `detail` (design D1).
         """
         today = date.today()
         subs = self.search([
@@ -686,6 +710,7 @@ class KeykeepSubscription(models.Model):
             ("responsible_id", "!=", False),
         ])
         sent = 0
+        objects = []
         for sub in subs:
             if not sub.notify_days_before:
                 continue
@@ -710,15 +735,33 @@ class KeykeepSubscription(models.Model):
                 subtype_xmlid="mail.mt_note",
             )
             sent += 1
+            objects.append({
+                "model": "keykeep.subscription",
+                "id": sub.id,
+                "role": "read",
+                "detail": "renewal reminder sent to %s"
+                          % (sub.responsible_id.name or ""),
+            })
         _logger.info(
             "Keykeep: Sent %d renewal reminders (of %d candidates).",
             sent, len(subs))
+        return {
+            "result": {
+                "count": sent,
+                "summary": "%d renewal reminder(s) sent" % sent,
+            },
+            "objects": objects,
+        }
 
     # --- Cron: Credential expiry warnings ---
 
     @api.model
     def _cron_check_credential_expiry(self):
-        """Daily cron: warn about credentials expiring within 30, 14, or 7 days."""
+        """Daily cron: warn about credentials expiring within 30, 14, or 7 days.
+
+        Returns the cron_tick result contract: `count` is the number of
+        warnings posted, one `read` row per credential with the days left.
+        """
         today = date.today()
         thresholds = [30, 14, 7]
         creds = self.env["keykeep.credential"].search([
@@ -726,6 +769,7 @@ class KeykeepSubscription(models.Model):
             ("renewal_reminder", "=", True),
         ])
         sent = 0
+        objects = []
         for cred in creds:
             days_left = (cred.expiry_date - today).days
             if days_left not in thresholds:
@@ -745,7 +789,7 @@ class KeykeepSubscription(models.Model):
                     "%(date)s.</p>"
                 ) % {
                     "cred": escape(cred.name),
-                    "type": escape(cred.get_credential_type_display() or ""),
+                    "type": escape(dict(cred._fields["credential_type"].selection).get(cred.credential_type) or ""),
                     "sub": escape(sub.name),
                     "days": days_left,
                     "date": fields.Date.to_string(cred.expiry_date),
@@ -755,8 +799,22 @@ class KeykeepSubscription(models.Model):
                 subtype_xmlid="mail.mt_note",
             )
             sent += 1
+            objects.append({
+                "model": "keykeep.credential",
+                "id": cred.id,
+                "role": "read",
+                "detail": "expires in %d day(s) on %s"
+                          % (days_left, fields.Date.to_string(cred.expiry_date)),
+            })
         _logger.info(
             "Keykeep: Sent %d credential expiry warnings.", sent)
+        return {
+            "result": {
+                "count": sent,
+                "summary": "%d credential expiry warning(s) sent" % sent,
+            },
+            "objects": objects,
+        }
 
     # --- Cron: Credential rotation health ---
 
@@ -766,10 +824,14 @@ class KeykeepSubscription(models.Model):
 
         Idempotent per (credential, month): a credential that has been stale
         for 200 days must not produce a new message every single day.
+
+        Returns the cron_tick result contract: `count` is the number of
+        rotation warnings posted, one `read` row per credential.
         """
         today = date.today()
         creds = self.env["keykeep.credential"].search([])
         sent = 0
+        objects = []
         for cred in creds:
             if not cred.rotation_age or cred.rotation_age <= 90:
                 continue
@@ -786,7 +848,7 @@ class KeykeepSubscription(models.Model):
                     "%(days)d days.</p>"
                 ) % {
                     "cred": escape(cred.name),
-                    "type": escape(cred.get_credential_type_display() or ""),
+                    "type": escape(dict(cred._fields["credential_type"].selection).get(cred.credential_type) or ""),
                     "sub": escape(sub.name),
                     "days": cred.rotation_age,
                 },
@@ -795,21 +857,46 @@ class KeykeepSubscription(models.Model):
                 subtype_xmlid="mail.mt_note",
             )
             sent += 1
+            objects.append({
+                "model": "keykeep.credential",
+                "id": cred.id,
+                "role": "read",
+                "detail": "not rotated for %d day(s)" % cred.rotation_age,
+            })
         _logger.info(
             "Keykeep: Sent %d credential rotation warnings.", sent)
+        return {
+            "result": {
+                "count": sent,
+                "summary": "%d credential rotation warning(s) sent" % sent,
+            },
+            "objects": objects,
+        }
 
     # --- Cron: Access log cleanup ---
 
     @api.model
     def _cron_cleanup_access_logs(self):
-        """Daily cron: delete access log entries older than retention period."""
+        """Daily cron: delete access log entries older than retention period.
+
+        Returns the cron_tick result contract with `count` = rows deleted and
+        no object rows: the rows are gone, so a row pointing at one would be
+        a dead link (design D2). A disabled cleanup reports `count = 0` with
+        a summary saying so — not `None` (design D3).
+        """
         retention_days = int(
             self.env["ir.config_parameter"].sudo().get_param(
                 "keykeep.access_log_retention_days", "730"
             )
         )
         if retention_days <= 0:
-            return
+            _logger.info("Keykeep: Access log cleanup disabled (retention 0).")
+            return {
+                "result": {
+                    "count": 0,
+                    "summary": "cleanup disabled (retention 0)",
+                },
+            }
         cutoff = fields.Datetime.now() - timedelta(days=retention_days)
         logs = self.env["keykeep.credential.access.log"].search([
             ("accessed_at", "<", cutoff),
@@ -817,6 +904,15 @@ class KeykeepSubscription(models.Model):
         count = len(logs)
         logs.unlink()
         _logger.info("Keykeep: Cleaned up %d access log entries older than %d days.", count, retention_days)
+        return {
+            "result": {
+                "count": count,
+                "summary": (
+                    f"{count} access log row(s) older than "
+                    f"{retention_days} days deleted"
+                ),
+            },
+        }
 
     # --- Constraints ---
 
